@@ -37,7 +37,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
+from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2, scatter_qfa_kv
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
@@ -166,7 +166,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     - Write path (reshape_and_cache): Q/K per-token-head dynamic
       quantization (``npu_dynamic_quant``), V static per-head
       (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
-      into the packet views by the triton kernels in ``qfa_kv_scatter``.
+      into the packet views by the Triton kernel in ``qfa_kv_scatter``.
     - Read path: one QFA call per step for the whole batch (decode and
       prefill alike).
 
@@ -356,7 +356,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             raise RuntimeError(
                 f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
             )
-        k_nz, k_descale, v_nz = kv_cache
+        k_nz = kv_cache[0]
 
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
         k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key[:num_actual_tokens], dst_type=torch.int8)
@@ -377,14 +377,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         # Padded rows arrive clamped to slot 0 (null block), keeping shapes
         # static for aclgraph capture.
-        from vllm_ascend.ops.triton.qfa_kv_scatter import (
-            scatter_k_descale,
-            scatter_kv_payload,
-        )
-
-        scatter_kv_payload(k_int8, k_nz, (pages, pos))
-        scatter_kv_payload(v_int8, v_nz, (pages, pos))
-        scatter_k_descale(k_descale_tok, k_descale, (pages, pos))
+        scatter_qfa_kv(k_int8, v_int8, k_descale_tok, kv_cache, (pages, pos))
 
         notify_kv_cache_written()
         return query, key, value, output
