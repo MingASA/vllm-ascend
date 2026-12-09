@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """QFA INT8 K/V payload and K-descale writes must preserve bytes owned by other requests."""
 
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -12,14 +14,20 @@ from vllm_ascend.attention.attention_int8_gqa import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qfa_kv_scatter import (
+    _scatter_k_descale_kernel,
+    _scatter_kv_payload_kernel,
     _scatter_qfa_kv_kernel,
+    scatter_k_descale,
+    scatter_kv_payload,
     scatter_qfa_kv,
 )
 
 BLOCK_SIZE = 128
 DIM = 256
 FRAGS = DIM // 32
+USE_FUSED_SCATTER = get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_FUSED_KV_SCATTER)
 ASCEND_ONLY = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="The QFA INT8 KV cache targets A2/A3; A5 serves KV quantization through the mxfp8 path",
@@ -66,7 +74,12 @@ def _write_reference(views, slots, k, v, kd):
 
 
 def _scatter(views, k, v, kd, slot_index):
-    scatter_qfa_kv(k, v, kd, views, slot_index)
+    if USE_FUSED_SCATTER:
+        scatter_qfa_kv(k, v, kd, views, slot_index)
+    else:
+        scatter_kv_payload(k, views[0], slot_index)
+        scatter_kv_payload(v, views[2], slot_index)
+        scatter_k_descale(kd, views[1], slot_index)
 
 
 def _scatter_replay_cases():
@@ -177,8 +190,9 @@ def test_scatter_grid_stride_large_batch():
 def test_token_counts_reuse_compilation(heads, monkeypatch):
     """Changing token counts must preserve bytes and reuse the compiled kernels.
 
-    Heads=8 is outside the parity matrix (1/2/4), so the first scatter
-    must compile the fused kernel once.
+    heads=8 deliberately sits outside the parity matrix (1/2/4), so the
+    selected kernels start cold and the first scatter compiles them. The
+    compile count then stays flat across token counts.
     """
     blocks, max_tokens = 8, 257
     raw = torch.full((blocks * _pitch(heads),), 13, dtype=torch.int8, device="npu")
@@ -188,13 +202,21 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
     slots = torch.arange(max_tokens, dtype=torch.int64) * 37 % (blocks * BLOCK_SIZE)
     k, v, kd = _payloads(max_tokens, heads, 7)
     compile_events = []
-    original_compile = _scatter_qfa_kv_kernel._do_compile
+    kernels = (
+        (_scatter_qfa_kv_kernel,) if USE_FUSED_SCATTER else (_scatter_kv_payload_kernel, _scatter_k_descale_kernel)
+    )
 
-    def record(*args, **kwargs):
-        compile_events.append(args[0])
-        return original_compile(*args, **kwargs)
+    def make_recorder(kernel):
+        original = kernel._do_compile
 
-    monkeypatch.setattr(_scatter_qfa_kv_kernel, "_do_compile", record)
+        def record(*args, **kwargs):
+            compile_events.append(args[0])
+            return original(*args, **kwargs)
+
+        return record
+
+    for kernel in kernels:
+        monkeypatch.setattr(kernel, "_do_compile", make_recorder(kernel))
     first_count = None
     for tokens in (1, 2, 31, 32, 33, 64, 65, 128, 129, 257):
         slot_index = tuple(index.npu() for index in (slots[:tokens] // BLOCK_SIZE, slots[:tokens] % BLOCK_SIZE))
@@ -204,21 +226,50 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
         torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
         if first_count is None:
             first_count = len(compile_events)
-            assert first_count == 1
+            assert first_count == len(kernels)
         assert len(compile_events) == first_count
 
 
 @ASCEND_ONLY
-def test_empty_scatter_preserves_cache():
+@pytest.mark.parametrize("wrapper", ["payload", "descale"])
+def test_empty_scatter_preserves_cache(wrapper):
     heads, blocks = 2, 4
     raw = torch.full((blocks * _pitch(heads),), 13, dtype=torch.int8, device="npu")
     views = _views_on(raw, heads, blocks)
     before = raw.cpu()
     empty_index = (torch.empty(0, dtype=torch.int64, device="npu"),) * 2
-    payload = torch.empty(0, heads, DIM, dtype=torch.int8, device="npu")
-    descale = torch.empty(0, heads, dtype=torch.float32, device="npu")
-    _scatter(views, payload, payload, descale, empty_index)
+    if wrapper == "payload":
+        scatter_kv_payload(torch.empty(0, heads, DIM, dtype=torch.int8, device="npu"), views[0], empty_index)
+    else:
+        scatter_k_descale(torch.empty(0, heads, dtype=torch.float32, device="npu"), views[1], empty_index)
     torch.npu.synchronize()
+    torch.testing.assert_close(raw.cpu(), before, rtol=0, atol=0)
+
+
+@ASCEND_ONLY
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("wrapper", ["payload", "descale"])
+def test_mismatched_source_size_is_rejected_before_launch(heads, wrapper, monkeypatch):
+    blocks, tokens = 2, 2
+    raw = torch.full((blocks * _pitch(heads),), 13, dtype=torch.int8, device="npu")
+    views = _views_on(raw, heads, blocks)
+    before = raw.cpu()
+    slot_index = tuple(index.npu() for index in (torch.tensor([1, 2]), torch.tensor([3, 4])))
+    if wrapper == "payload":
+        kernel = MagicMock()
+        monkeypatch.setattr("vllm_ascend.ops.triton.qfa_kv_scatter._scatter_kv_payload_kernel", kernel)
+        source = torch.ones(tokens + 1, heads, DIM, dtype=torch.int8, device="npu")
+        message = f"KV payload contains {source.numel()} elements; expected {tokens * heads * DIM}."
+        with pytest.raises(ValueError, match=message):
+            scatter_kv_payload(source, views[0], slot_index)
+    else:
+        kernel = MagicMock()
+        monkeypatch.setattr("vllm_ascend.ops.triton.qfa_kv_scatter._scatter_k_descale_kernel", kernel)
+        source = torch.ones(tokens + 1, heads, dtype=torch.float32, device="npu")
+        message = f"K descale contains {source.numel()} elements; expected {tokens * heads}."
+        with pytest.raises(ValueError, match=message):
+            scatter_k_descale(source, views[1], slot_index)
+    kernel.__getitem__.assert_not_called()
     torch.testing.assert_close(raw.cpu(), before, rtol=0, atol=0)
 
 
