@@ -1,0 +1,12 @@
+--- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+@@ -443,7 +443,8 @@
+             and not apply_router_weight_on_input
+             and dynamic_scale is None
+             and self.lora_context is None
+-            and 0 < active_num < global_num_experts == self.num_experts <= MAX_KEY_VALUE_ROUTING_EXPERTS
++            and 0 < active_num * 4 <= global_num_experts
++            and global_num_experts == self.num_experts <= MAX_KEY_VALUE_ROUTING_EXPERTS
+         ):
+             group_list_type = EXPERT_TOKEN_NUMS_TYPE_KEY_VALUE
+         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(

@@ -1,0 +1,140 @@
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -126,6 +126,8 @@
+     MINIMAX_M3_GBSA_METADATA_REUSE = auto()
+     # Select the compatibility grouped-top-k router used by the fused-MoE path.
+     FUSED_MOE_COMPATIBILITY = auto()
++    # Prefer key-value groups for lightly routed BF16 expert matmuls.
++    BF16_MOE_SPARSE_GROUPS = auto()
+     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
+     FUSED_ROTARY_MUL_INTERLEAVE = auto()
+     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
+@@ -410,6 +412,7 @@
+     }
+ )
+ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
++    HardwareCapability.BF16_MOE_SPARSE_GROUPS,
+     HardwareCapability.GMM1_SITU_QUANT_MSD,
+     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
+     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+--- a/vllm_ascend/ops/fused_moe/dataclass/fused_experts.py
++++ b/vllm_ascend/ops/fused_moe/dataclass/fused_experts.py
+@@ -142,6 +142,7 @@
+     w1_offset: torch.Tensor | None = None,
+     w2_offset: torch.Tensor | None = None,
+     lora_context=None,
++    allow_sparse_groups: bool = False,
+ ) -> MoEFusedExpertsInput:
+     return MoEFusedExpertsInput(
+         hidden_states=hidden_states,
+@@ -166,6 +167,7 @@
+             mc2_mask=mc2_mask,
+             apply_router_weight_on_input=apply_router_weight_on_input,
+             pertoken_scale=pertoken_scale,
++            allow_sparse_groups=allow_sparse_groups,
+         ),
+         activation=activation,
+         need_trans=need_trans,
+--- a/vllm_ascend/ops/fused_moe/dataclass/router_input.py
++++ b/vllm_ascend/ops/fused_moe/dataclass/router_input.py
+@@ -36,3 +36,5 @@
+     mc2_mask: torch.Tensor | None
+     apply_router_weight_on_input: bool
+     pertoken_scale: torch.Tensor | None = None
++    # Layer-level eligibility. AllGather also checks the runtime routing shape.
++    allow_sparse_groups: bool = False
+--- a/vllm_ascend/ops/fused_moe/routed_experts.py
++++ b/vllm_ascend/ops/fused_moe/routed_experts.py
+@@ -18,6 +18,7 @@
+
+ import torch
+ import torch_npu
++import vllm.envs as envs
+ from vllm.config import get_current_vllm_config
+ from vllm.distributed.utils import is_weak_contiguous
+ from vllm.forward_context import get_forward_context
+@@ -66,6 +67,9 @@
+         super().__init__(moe=moe)
+         self.lora_context = None
+         self._lora_routing = None
++        self._supports_sparse_groups = not envs.VLLM_BATCH_INVARIANT and get_current_hardware_profile().supports(
++            HardwareCapability.BF16_MOE_SPARSE_GROUPS
++        )
+
+     def set_lora_context(self, lora_context) -> None:
+         self.lora_context = lora_context
+@@ -162,6 +166,8 @@
+             activation = "swigluoai_uninterleave"
+
+         moe_comm_method = _EXTRA_CTX.moe_comm_method
++        lora_context = getattr(layer, "_ascend_moe_lora_context", None)
++        router = getattr(layer, "router", None)
+         return moe_comm_method.fused_experts(
+             fused_experts_input=build_fused_experts_input(
+                 hidden_states=x,
+@@ -175,7 +181,16 @@
+                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                 pertoken_scale=layer.ascend_pertoken_scale,
+                 activation=activation,
+-                lora_context=getattr(layer, "_ascend_moe_lora_context", None),
++                lora_context=lora_context,
++                allow_sparse_groups=(
++                    self._supports_sparse_groups
++                    and x.dtype == torch.bfloat16
++                    and not self.moe.use_ep
++                    and not self.moe.has_bias
++                    and lora_context is None
++                    and router is not None
++                    and router.eplb_state is None
++                ),
+             ),
+             quant_method=self,
+         )
+--- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+@@ -55,6 +55,8 @@
+
+ EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
+ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
++EXPERT_TOKEN_NUMS_TYPE_KEY_VALUE = 2
++MAX_KEY_VALUE_ROUTING_EXPERTS = 1024
+
+
+ def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
+@@ -430,20 +432,33 @@
+             first_expert_idx = 0
+             last_expert_idx = self.num_experts_local
+             global_num_experts = self.num_experts_local
++        active_num = num_tokens * self.top_k
++        group_list_type = EXPERT_TOKEN_NUMS_TYPE_COUNT
++        # The number of routes bounds the number of nonempty experts, even
++        # when the routing decisions change between ACL Graph replays.
++        if (
++            token_dispatch_input.routing.allow_sparse_groups
++            and expert_map is None
++            and global_redundant_expert_num == 0
++            and not apply_router_weight_on_input
++            and dynamic_scale is None
++            and self.lora_context is None
++            and 0 < active_num < global_num_experts == self.num_experts <= MAX_KEY_VALUE_ROUTING_EXPERTS
++        ):
++            group_list_type = EXPERT_TOKEN_NUMS_TYPE_KEY_VALUE
+         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+             hidden_states,
+             topk_ids,
+             scale=dynamic_scale,
+-            active_num=num_tokens * self.top_k,
++            active_num=active_num,
+             expert_num=global_num_experts,
+-            expert_tokens_num_type=1,
++            expert_tokens_num_type=group_list_type,
+             expert_tokens_num_flag=True,
+             active_expert_range=[first_expert_idx, last_expert_idx],
+             quant_mode=quant_mode,
+             act_quant_type=act_quant_type,
+         )
+         expert_tokens = expert_tokens.to(torch.int64)
+-        group_list_type = 1  # `count` mode
+
+         return MoETokenDispatchOutput(
+             hidden_states=sorted_hidden_states,

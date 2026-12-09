@@ -1,0 +1,5 @@
+concurrency,num_requests,early_baseline_vs_quarter,late_baseline_vs_quarter,early_vs_late_baseline
+1,12,12,12,12
+4,16,16,14,14
+16,64,52,50,55
+32,128,117,119,111
